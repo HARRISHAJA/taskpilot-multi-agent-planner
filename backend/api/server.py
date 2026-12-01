@@ -1,0 +1,397 @@
+"""
+FastAPI REST and Server-Sent Events (SSE) Streaming Server for TaskPilot.
+Provides real-time agent execution traces, task management, artifact delivery, and demo controllers.
+"""
+import os
+import json
+import asyncio
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from datetime import datetime
+
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .. import config
+from ..memory.database import db
+from ..graph.workflow import run_workflow
+from ..agents.coordinator import coordinator_agent
+from ..agents.task_analyzer import task_analyzer_agent
+from ..agents.planner import planning_agent
+from ..agents.desktop_agent import desktop_agent
+from ..agents.document_agent import document_agent
+from ..agents.browser_agent import browser_agent
+from ..agents.validation_agent import validation_agent
+from ..agents.memory_agent import memory_agent
+
+# Configure Logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s")
+logger = logging.getLogger("TaskPilot.API")
+
+app = FastAPI(
+    title="TaskPilot AI - Multi-Agent Desktop Productivity Backend",
+    description="Collaborative Multi-Agent AI Framework for Automated Desktop Task Execution",
+    version="1.0.0"
+)
+
+# CORS Configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=config.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Mount Output Files for Direct Downloads
+app.mount("/output_files", StaticFiles(directory=str(config.OUTPUT_DIR)), name="output_files")
+
+# =============================================================================
+# PYDANTIC REQUEST & RESPONSE SCHEMAS
+# =============================================================================
+
+class GoalAnalyzeRequest(BaseModel):
+    user_prompt: str
+    session_id: Optional[str] = None
+    clarification_answers: Optional[Dict[str, str]] = None
+
+class GoalPlanRequest(BaseModel):
+    user_prompt: str
+    session_id: Optional[str] = None
+    clarification_answers: Optional[Dict[str, str]] = None
+    custom_tasks: Optional[List[Dict[str, Any]]] = None
+
+class WorkflowRunRequest(BaseModel):
+    user_prompt: str
+    session_id: Optional[str] = None
+    clarification_answers: Optional[Dict[str, str]] = None
+    tasks: Optional[List[Dict[str, Any]]] = None
+
+class SingleTaskRunRequest(BaseModel):
+    task_id: str
+    goal_id: str
+    session_id: str
+
+class ActionConfirmRequest(BaseModel):
+    confirmation_id: str
+    approved: bool
+
+# =============================================================================
+# API ENDPOINTS
+# =============================================================================
+
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "service": "TaskPilot Multi-Agent Framework",
+        "groq_configured": bool(config.GROQ_API_KEY),
+        "db_path": str(config.DB_PATH),
+        "output_dir": str(config.OUTPUT_DIR),
+        "timestamp": datetime.now().isoformat()
+    }
+
+@app.post("/api/goal/analyze")
+def analyze_goal(req: GoalAnalyzeRequest):
+    """Analyze high-level goal and determine if clarifications are required."""
+    s_id = req.session_id or db.create_session(name=f"Goal: {req.user_prompt[:30]}")
+    goal_id = f"goal_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    
+    # Requirement Check
+    req_check = task_analyzer_agent.check_requirements(user_prompt=req.user_prompt)
+    if req_check.get("clarification_needed") and not req.clarification_answers:
+        return {
+            "session_id": s_id,
+            "goal_id": goal_id,
+            "clarification_needed": True,
+            "questions": req_check.get("questions", []),
+            "reason": req_check.get("reason", "Clarification needed.")
+        }
+
+    # Decompose Goal
+    decomp = task_analyzer_agent.analyze_and_decompose(
+        session_id=s_id,
+        goal_id=goal_id,
+        user_prompt=req.user_prompt,
+        clarification_answers=req.clarification_answers
+    )
+
+    return {
+        "session_id": s_id,
+        "goal_id": goal_id,
+        "clarification_needed": False,
+        "goal_title": decomp["goal_title"],
+        "goal_summary": decomp["goal_summary"],
+        "tasks": decomp["tasks"]
+    }
+
+@app.post("/api/goal/plan")
+def plan_goal(req: GoalPlanRequest):
+    """Decompose and schedule tasks into a dependency-ordered execution plan."""
+    s_id = req.session_id or db.create_session(name=f"Plan: {req.user_prompt[:30]}")
+    goal_id = f"goal_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+
+    # Register goal in DB
+    db.create_goal(
+        goal_id=goal_id,
+        session_id=s_id,
+        user_prompt=req.user_prompt,
+        title=f"Goal: {req.user_prompt[:40]}",
+        summary="Plan generated by Planning Agent."
+    )
+
+    tasks_to_plan = req.custom_tasks
+    if not tasks_to_plan:
+        decomp = task_analyzer_agent.analyze_and_decompose(
+            session_id=s_id,
+            goal_id=goal_id,
+            user_prompt=req.user_prompt,
+            clarification_answers=req.clarification_answers
+        )
+        tasks_to_plan = decomp.get("tasks", [])
+
+    plan = planning_agent.build_execution_plan(
+        session_id=s_id,
+        goal_id=goal_id,
+        tasks=tasks_to_plan
+    )
+
+    return {
+        "session_id": s_id,
+        "goal_id": goal_id,
+        "plan": plan
+    }
+
+@app.post("/api/workflow/run")
+def execute_workflow(req: WorkflowRunRequest, bg_tasks: BackgroundTasks):
+    """Trigger full LangGraph multi-agent execution pipeline."""
+    s_id = req.session_id or db.create_session(name=f"Workflow: {req.user_prompt[:30]}")
+    
+    # Run workflow synchronously or in background
+    result_state = run_workflow(
+        user_input=req.user_prompt,
+        session_id=s_id,
+        clarifications=req.clarification_answers,
+        predefined_tasks=req.tasks
+    )
+
+    return {
+        "session_id": s_id,
+        "goal_id": result_state.get("goal_id"),
+        "final_status": result_state.get("current_step"),
+        "tasks": result_state.get("tasks", []),
+        "final_response": result_state.get("final_response")
+    }
+
+@app.post("/api/task/execute-single")
+def execute_single_task(req: SingleTaskRunRequest):
+    """Execute a single specific task and validate output."""
+    task = db.get_task(task_id=req.task_id, goal_id=req.goal_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+
+    agent_name = task.get("assigned_agent", "desktop_agent")
+    
+    # Execute with designated worker
+    if agent_name == "document_agent":
+        exec_res = document_agent.execute(session_id=req.session_id, goal_id=req.goal_id, task=task)
+    elif agent_name == "browser_agent":
+        exec_res = browser_agent.execute(session_id=req.session_id, goal_id=req.goal_id, task=task)
+    else:
+        exec_res = desktop_agent.execute(session_id=req.session_id, goal_id=req.goal_id, task=task)
+
+    # Validate output
+    val_res = validation_agent.validate_task_result(
+        session_id=req.session_id,
+        goal_id=req.goal_id,
+        task=task,
+        execution_result=exec_res
+    )
+
+    is_success = val_res.get("valid", False)
+
+    # Persist with Memory Agent
+    memory_agent.record_task_outcome(
+        session_id=req.session_id,
+        goal_id=req.goal_id,
+        task=task,
+        execution_result=exec_res,
+        validation_result=val_res,
+        is_success=is_success
+    )
+
+    # Update overall goal progress
+    all_tasks = db.get_tasks_for_goal(req.goal_id)
+    progress = coordinator_agent.compute_progress(all_tasks)
+    db.update_goal_progress(goal_id=req.goal_id, progress=progress)
+
+    return {
+        "task_id": req.task_id,
+        "status": "COMPLETED" if is_success else "FAILED",
+        "execution_result": exec_res,
+        "validation_result": val_res,
+        "progress": progress
+    }
+
+@app.get("/api/tasks")
+def list_tasks(goal_id: Optional[str] = None):
+    """List tasks for a specific goal or latest active goal."""
+    if not goal_id:
+        goals = db.list_goals(limit=1)
+        if not goals:
+            return []
+        goal_id = goals[0]["id"]
+
+    tasks = db.get_tasks_for_goal(goal_id=goal_id)
+    return tasks
+
+@app.get("/api/sessions")
+def list_sessions(limit: int = 50):
+    """List recent sessions with goals and status."""
+    return db.list_sessions(limit=limit)
+
+@app.get("/api/sessions/{session_id}")
+def get_session_details(session_id: str):
+    """Get full audit history, traces, and logs for a session."""
+    history = memory_agent.get_session_history(session_id=session_id)
+    return history
+
+@app.get("/api/logs")
+def get_logs(session_id: Optional[str] = None, limit: int = 100):
+    """Get execution logs."""
+    if not session_id:
+        sessions = db.list_sessions(limit=1)
+        session_id = sessions[0]["id"] if sessions else ""
+    return db.get_logs(session_id=session_id, limit=limit)
+
+@app.get("/api/traces")
+def get_traces(session_id: Optional[str] = None, limit: int = 100):
+    """Get live agent traces."""
+    if not session_id:
+        sessions = db.list_sessions(limit=1)
+        session_id = sessions[0]["id"] if sessions else ""
+    return db.get_traces(session_id=session_id, limit=limit)
+
+@app.get("/api/stream/{session_id}")
+async def stream_agent_traces(session_id: str, request: Request):
+    """Server-Sent Events (SSE) stream for live agent execution updates."""
+    async def event_generator():
+        last_log_id = 0
+        last_trace_id = 0
+        while True:
+            if await request.is_disconnected():
+                break
+
+            # Fetch fresh logs
+            logs = db.get_logs(session_id=session_id, limit=100)
+            new_logs = [l for l in logs if l["id"] > last_log_id]
+            if new_logs:
+                last_log_id = max(l["id"] for l in new_logs)
+                yield f"event: log\ndata: {json.dumps(new_logs)}\n\n"
+
+            # Fetch fresh traces
+            traces = db.get_traces(session_id=session_id, limit=100)
+            new_traces = [t for t in traces if t["id"] > last_trace_id]
+            if new_traces:
+                last_trace_id = max(t["id"] for t in new_traces)
+                yield f"event: trace\ndata: {json.dumps(new_traces)}\n\n"
+
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+@app.get("/api/output-files")
+def list_output_files():
+    """List all files in the output directory with metadata."""
+    files = []
+    output_dir = config.OUTPUT_DIR
+    for item in output_dir.rglob("*"):
+        if item.is_file():
+            rel_path = str(item.relative_to(output_dir)).replace("\\", "/")
+            files.append({
+                "filename": item.name,
+                "relative_path": rel_path,
+                "size_bytes": item.stat().st_size,
+                "modified_at": datetime.fromtimestamp(item.stat().st_mtime).isoformat(),
+                "extension": item.suffix.lower(),
+                "download_url": f"/output_files/{rel_path}"
+            })
+    files.sort(key=lambda x: x["modified_at"], reverse=True)
+    return files
+
+@app.get("/api/download/{file_path:path}")
+def download_output_file(file_path: str):
+    """Download a generated file safely."""
+    target = (config.OUTPUT_DIR / file_path).resolve()
+    if not target.exists() or not target.is_file() or not target.is_relative_to(config.OUTPUT_DIR.resolve()):
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(path=str(target), filename=target.name)
+
+# =============================================================================
+# BUILT-IN DEMO CONTROLLERS
+# =============================================================================
+
+@app.post("/api/demos/{demo_id}")
+def run_demo(demo_id: int):
+    """Trigger one of the 5 official academic/enterprise demo scenarios."""
+    session_id = f"demo_{demo_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+
+    if demo_id == 1:
+        prompt = "Prepare my final year project for submission."
+        return run_workflow(user_input=prompt, session_id=session_id)
+
+    elif demo_id == 2:
+        prompt = "Create a project task tracker in Excel with 10 tasks."
+        return run_workflow(user_input=prompt, session_id=session_id)
+
+    elif demo_id == 3:
+        prompt = "Organize my project folder."
+        return run_workflow(user_input=prompt, session_id=session_id)
+
+    elif demo_id == 4:
+        prompt = "Create a 5-slide presentation about my AI project."
+        return run_workflow(user_input=prompt, session_id=session_id)
+
+    elif demo_id == 5:
+        # Forced Validation Failure & Automatic Replanning
+        prompt = "Create a 5-slide presentation about my AI project (Forced Validation Replan Demo)."
+        demo_tasks = [
+            {
+                "task_id": "T001",
+                "title": "Generate AI Presentation with Initial Partial Slide Count",
+                "description": "Intentionally generates only 2 slides on first attempt to trigger validation failure and prove self-healing replanning.",
+                "priority": "HIGH",
+                "estimated_duration": "5 minutes",
+                "dependencies": [],
+                "assigned_agent": "document_agent",
+                "action_type": "generate_pptx",
+                "parameters": {
+                    "filename": "Replanned_AI_Presentation.pptx",
+                    "title": "TaskPilot Self-Healing Agent Architecture",
+                    "slide_count": 5,
+                    "simulate_partial_failure": True
+                }
+            },
+            {
+                "task_id": "T002",
+                "title": "Validate 5-Slide Presentation Deck",
+                "description": "Validation Agent verifies presentation has exactly 5 slides. Rejects initial 2-slide generation, triggering automated replanning.",
+                "priority": "CRITICAL",
+                "estimated_duration": "5 minutes",
+                "dependencies": ["T001"],
+                "assigned_agent": "validation_agent",
+                "action_type": "validate_pptx",
+                "parameters": {
+                    "filename": "Replanned_AI_Presentation.pptx",
+                    "expected_slide_count": 5
+                }
+            }
+        ]
+        return run_workflow(user_input=prompt, session_id=session_id, predefined_tasks=demo_tasks)
+
+    else:
+        raise HTTPException(status_code=400, detail=f"Invalid demo_id {demo_id}. Choose 1 to 5.")

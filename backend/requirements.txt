@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+langgraph
+playwright
+pywinauto
+pyautogui
+easyocr
+openai-whisper
+pydantic
+
