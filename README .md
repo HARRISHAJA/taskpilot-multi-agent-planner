@@ -5,13 +5,13 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?style=for-the-badge&logo=fastapi)
 ![React](https://img.shields.io/badge/React_18-TypeScript-61DAFB?style=for-the-badge&logo=react)
 ![SQLite](https://img.shields.io/badge/SQLite-Thread_Safe_Persistence-003B57?style=for-the-badge&logo=sqlite)
-![Tests](https://img.shields.io/badge/Tests-21%2F21_Passing-brightgreen?style=for-the-badge)
+![Tests](https://img.shields.io/badge/Tests-21_passed-brightgreen?style=for-the-badge)
 
 ---
 
 ## 1. Executive Concept & System Architecture
 
-**TaskPilot** is a production-grade, collaborative multi-agent AI system that converts natural-language productivity goals into structured, dependency-ordered tasks, delegates execution across 8 specialized AI agents governed by a **LangGraph** state machine, performs real filesystem and office document operations (Word, Excel, PowerPoint), rigorously validates outputs on disk, and automatically replans upon validation failure.
+**TaskPilot** is a working multi-agent AI prototype that converts natural-language productivity goals into structured, dependency-ordered tasks, delegates execution across 8 specialized AI agents governed by a **LangGraph** state machine, performs real filesystem and office document operations (Word, Excel, PowerPoint), rigorously validates outputs on disk, and automatically replans upon validation failure.
 
 ```
                     ┌──────────────────────────────────────┐
@@ -160,6 +160,18 @@ The database is automatically initialized at `data/taskpilot.db`:
 
 ---
 
+## 6A. My Role
+
+I designed the idea and requirements for this project: the 8-agent architecture, the disk-level validation step, and the self-healing replanning loop. I built it with the help of AI coding assistants, writing the prompts, reviewing the output, and verifying it with an automated test suite (21 tests, all passing on my machine).
+
+## 6B. Limitations
+
+- Demo 5 uses a *simulated* partial failure (`simulate_partial_failure`) to demonstrate the replanning loop.
+- The built-in rule engine works offline; the optional LLM providers (Groq, Ollama) need their own keys or setup.
+- This is a prototype for learning and demonstration, not a hardened production system.
+
+---
+
 ## 7. How to Run Locally
 
 ### Prerequisites
@@ -212,3 +224,13 @@ python -m pytest tests/ -v
 ```
 
 All 21 unit, invariant, replanning, and end-to-end multi-agent orchestration tests will execute and report pass/fail verdicts.
+
+---
+
+## 9. Configuration
+
+Copy `.env.example` to `.env` and fill in only the values you need. The Groq key is optional.
+
+## 10. Author
+
+Mohamed Harris H, B.Tech AI & Data Science, Rajalakshmi Engineering College, Chennai.
